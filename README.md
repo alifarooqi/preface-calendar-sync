@@ -15,6 +15,11 @@ Each synced event is tagged with `source=preface-sync` and `type=class` or
 `type=pencil` in its private extended properties, so you can filter or
 bulk-select them in Google Calendar.
 
+Each run refreshes the next 60 days (today onwards). Synced events for dates
+that have already passed are left in place, so the calendar keeps its history.
+If a past range is ever missing, `--backfill` can re-add it without creating
+duplicates (see below).
+
 ## Setup (forked repo)
 
 ### 1. Fork & enable Actions
@@ -76,3 +81,18 @@ set -a; source .env; set +a && python3 main.py
 ```
 
 Add `--dry-run` to preview without modifying the calendar.
+
+To re-add synced events for days that are missing (for example after an older
+version of the script pruned them), backfill a past range:
+
+```sh
+python3 main.py --backfill 60     # the 60 days before today
+```
+
+Backfill only fills empty slots: existing synced events are matched by the
+time they occupy, so it is safe to run repeatedly. How far back the portal
+returns bookings depends on its retention — dates it no longer remembers
+cannot be recovered.
+
+From the Actions tab, **Run workflow** accepts the same range in the
+`backfill_days` input; leaving it blank runs the normal sync.
