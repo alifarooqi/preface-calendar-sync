@@ -167,38 +167,47 @@ def _pencil_description(mark):
     return f"{note} Pencilled by {pencilled_by}." if pencilled_by else note
 
 
-def _month_range(year, month):
-    """Return (time_min, time_max) ISO strings for a given calendar month."""
-    time_min = datetime(year, month, 1, 0, 0, 0, tzinfo=TZ).isoformat()
-    if month == 12:
-        time_max = datetime(year + 1, 1, 1, 23, 59, 59, tzinfo=TZ).isoformat()
-    else:
-        time_max = datetime(year, month + 1, 1, 23, 59, 59, tzinfo=TZ).isoformat()
-    return time_min, time_max
+def _window_bounds(start_date, end_date):
+    """Return (time_min, time_max) ISO strings for the inclusive sync window.
 
-
-def _months_between(start_date, end_date):
-    """Return every (year, month) touched by the inclusive date range."""
-    months = []
-    cursor = start_date.replace(day=1)
-    while cursor <= end_date:
-        months.append((cursor.year, cursor.month))
-        cursor = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
-    return months
-
-
-def clear_synced_events(service, start_date, end_date, dry_run=False):
-    """Deletes previously synced events for every month in the sync window.
-
-    Clearing the whole window rather than only months that currently have
-    events matters for pencilled slots: a pencil mark can be withdrawn or
-    confirmed without ever becoming a class, so there may be no event left
-    in its month to derive the range from and its synced copy would linger.
+    Google Calendar's timeMax is exclusive, so it points at midnight on the
+    day after end_date.
     """
-    for year, month in _months_between(start_date, end_date):
-        time_min, time_max = _month_range(year, month)
-        log.info("Clearing synced events for %d-%02d...", year, month)
+    time_min = datetime(start_date.year, start_date.month, start_date.day, tzinfo=TZ)
+    time_max = datetime(end_date.year, end_date.month, end_date.day, tzinfo=TZ) + timedelta(days=1)
+    return time_min.isoformat(), time_max.isoformat()
 
+
+def _parse_dt(value):
+    """Parse a portal or Google Calendar timestamp into an aware datetime."""
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    # The portal omits the offset; those timestamps are Hong Kong local time.
+    return dt.replace(tzinfo=TZ) if dt.tzinfo is None else dt
+
+
+def _event_bounds(event):
+    """Return (start, end) datetimes from a Google Calendar API event."""
+    def _one(field):
+        raw = event.get(field) or {}
+        value = raw.get("dateTime") or raw.get("date")
+        return _parse_dt(value) if value else None
+
+    return _one("start"), _one("end")
+
+
+def _slot_key(start, end):
+    """Identify a slot by the time it occupies, regardless of title or formatting."""
+    return (start.timestamp(), end.timestamp())
+
+
+def _list_synced_events(service, start_date, end_date):
+    """Return every event tagged source=preface-sync inside the date range."""
+    time_min, time_max = _window_bounds(start_date, end_date)
+
+    # Collect first: deleting while paginating invalidates the page tokens.
+    events = []
+    page_token = None
+    while True:
         events_result = service.events().list(
             calendarId=CALENDAR_ID,
             timeMin=time_min,
@@ -206,13 +215,80 @@ def clear_synced_events(service, start_date, end_date, dry_run=False):
             privateExtendedProperty=f"source={SYNC_SOURCE}",
             singleEvents=True,
             orderBy="startTime",
+            maxResults=2500,
+            pageToken=page_token,
         ).execute()
+        events.extend(events_result.get("items", []))
+        page_token = events_result.get("nextPageToken")
+        if not page_token:
+            break
+    return events
 
-        for event in events_result.get("items", []):
-            summary = event.get("summary", "")
-            log.info("Deleting stale event: %s (%s)", summary, event["start"].get("dateTime"))
-            if not dry_run:
-                service.events().delete(calendarId=CALENDAR_ID, eventId=event["id"]).execute()
+
+def clear_synced_events(service, start_date, end_date, dry_run=False):
+    """Deletes previously synced events for dates inside the sync window.
+
+    The deleted range matches the fetched range exactly. Deleting whole
+    months would wipe synced events from the current month that fall before
+    today, and those can never be re-created because the portal is only asked
+    for today onwards.
+
+    Still clearing the whole window rather than only dates that currently
+    have events matters for pencilled slots: a pencil mark can be withdrawn
+    or confirmed without ever becoming a class, so there may be no current
+    event to derive its date from and its synced copy would linger.
+    """
+    log.info("Clearing synced events from %s to %s...", start_date, end_date)
+
+    for event in _list_synced_events(service, start_date, end_date):
+        summary = event.get("summary", "")
+        log.info("Deleting stale event: %s (%s)", summary, event["start"].get("dateTime"))
+        if not dry_run:
+            service.events().delete(calendarId=CALENDAR_ID, eventId=event["id"]).execute()
+
+
+def _event_body(ev):
+    """Build the Google Calendar request body for one fetched event."""
+    event_body = {
+        "summary": ev["summary"],
+        "location": ev["location"],
+        "start": {"dateTime": ev["start"], "timeZone": "Asia/Hong_Kong"},
+        "end": {"dateTime": ev["end"], "timeZone": "Asia/Hong_Kong"},
+        "extendedProperties": {
+            "private": {
+                "source": SYNC_SOURCE,
+                "type": ev.get("type", "class"),
+            },
+        },
+    }
+    if ev.get("type") == "pencil":
+        # Pencilled slots are held but not confirmed: keep them visible as
+        # tentative while still blocking the time in availability lookups.
+        event_body["status"] = "tentative"
+        event_body["transparency"] = "opaque"
+    description = ev.get("description") or ""
+    if description:
+        event_body["description"] = description
+    return event_body
+
+
+def _create_event(service, ev, dry_run=False):
+    """Insert one fetched event, logging instead of raising on failure."""
+    if dry_run:
+        desc = ev.get("description") or ""
+        log.info(
+            "[DRY RUN] Would create: %s at %s%s",
+            ev["summary"],
+            ev["start"],
+            f"\n    {desc}" if desc else "",
+        )
+        return
+
+    try:
+        created_event = service.events().insert(calendarId=CALENDAR_ID, body=_event_body(ev)).execute()
+        log.info("Created: %s at %s", created_event.get("summary"), ev["start"])
+    except Exception as e:
+        log.error("Failed to create event %r: %s", ev["summary"], e)
 
 
 def sync_to_google_calendar(events, service, start_date, end_date, dry_run=False):
@@ -225,45 +301,63 @@ def sync_to_google_calendar(events, service, start_date, end_date, dry_run=False
 
     log.info("Writing %d events into Google Calendar...", len(events))
     for ev in events:
-        event_body = {
-            "summary": ev["summary"],
-            "location": ev["location"],
-            "start": {"dateTime": ev["start"], "timeZone": "Asia/Hong_Kong"},
-            "end": {"dateTime": ev["end"], "timeZone": "Asia/Hong_Kong"},
-            "extendedProperties": {
-                "private": {
-                    "source": SYNC_SOURCE,
-                    "type": ev.get("type", "class"),
-                },
-            },
-        }
-        if ev.get("type") == "pencil":
-            # Pencilled slots are held but not confirmed: keep them visible as
-            # tentative while still blocking the time in availability lookups.
-            event_body["status"] = "tentative"
-            event_body["transparency"] = "opaque"
-        description = ev.get("description") or ""
-        if description:
-            event_body["description"] = description
-        if dry_run:
-            desc = ev.get("description") or ""
-            log.info(
-                "[DRY RUN] Would create: %s at %s%s",
-                ev["summary"],
-                ev["start"],
-                f"\n    {desc}" if desc else "",
-            )
-        else:
-            try:
-                created_event = service.events().insert(calendarId=CALENDAR_ID, body=event_body).execute()
-                log.info("Created: %s at %s", created_event.get("summary"), ev["start"])
-            except Exception as e:
-                log.error("Failed to create event %r: %s", ev["summary"], e)
+        _create_event(service, ev, dry_run=dry_run)
+
+
+def backfill_past_events(service, days, dry_run=False):
+    """Re-adds synced events for the `days` before today.
+
+    Only slots that are not already on the calendar are written, so running
+    this repeatedly (or over a range the daily sync never lost) does not
+    create duplicates. Matching is by occupied time, not title: a class whose
+    title was edited in Google, or a pencil mark later confirmed as a class,
+    still occupies the same slot and must not be added again. Old synced
+    events from before the `type` property existed are matched the same way.
+
+    Whether the portal still returns a given past date depends on its history
+    retention; dates it has forgotten simply contribute no events.
+    """
+    if days < 1:
+        raise ValueError("backfill days must be at least 1")
+
+    today = datetime.now(TZ).date()
+    start_date, end_date = today - timedelta(days=days), today - timedelta(days=1)
+
+    occupied = set()
+    for event in _list_synced_events(service, start_date, end_date):
+        bounds = _event_bounds(event)
+        if all(bounds):
+            occupied.add(_slot_key(*bounds))
+    log.info("%d slot(s) already on the calendar for %s → %s", len(occupied), start_date, end_date)
+
+    events = fetch_schedule(start_date, end_date)
+    missing = []
+    for ev in events:
+        key = _slot_key(_parse_dt(ev["start"]), _parse_dt(ev["end"]))
+        if key in occupied:
+            continue
+        # The portal can return two bookings in one slot; only add it once.
+        occupied.add(key)
+        missing.append(ev)
+
+    log.info("Re-adding %d missing event(s)...", len(missing))
+    for ev in missing:
+        _create_event(service, ev, dry_run=dry_run)
+
+    # print rather than log: production runs silence logging to keep PII out of
+    # public Actions logs, but a manual backfill needs to report what it did.
+    print(f"{start_date} → {end_date}: portal returned {len(events)}, added {len(missing)}.")
 
 
 def main():
     arg_parser = argparse.ArgumentParser(description="Sync Preface class schedule to Google Calendar")
     arg_parser.add_argument("--dry-run", action="store_true", help="Print actions without modifying the calendar")
+    arg_parser.add_argument(
+        "--backfill",
+        type=int,
+        metavar="DAYS",
+        help="Re-add synced events from the DAYS before today, skipping slots already present, then exit",
+    )
     args = arg_parser.parse_args()
 
     # Production runs go through GitHub Actions; on a public repo those logs
@@ -274,6 +368,14 @@ def main():
         logging.getLogger().setLevel(logging.CRITICAL)
 
     service = get_calendar_service()
+
+    if args.backfill is not None:
+        if args.backfill < 1:
+            arg_parser.error("--backfill must be at least 1 day")
+        backfill_past_events(service, args.backfill, dry_run=args.dry_run)
+        log.info("Backfill complete!")
+        return
+
     start_date, end_date = sync_window()
     events = fetch_schedule(start_date, end_date)
     sync_to_google_calendar(events, service, start_date, end_date, dry_run=args.dry_run)

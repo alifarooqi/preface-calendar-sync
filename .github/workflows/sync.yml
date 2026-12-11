@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '0 21 * * *'    # 05:00 Asia/Hong_Kong daily (UTC+8, no DST)
   workflow_dispatch:         # manual trigger from the Actions tab
+    inputs:
+      backfill_days:
+        description: 'Re-add events from the last N days (leave blank for a normal sync)'
+        required: false
+        default: ''
 
 jobs:
   sync:
@@ -29,4 +34,10 @@ jobs:
           PREFACE_LOGIN: ${{ secrets.PREFACE_LOGIN }}
           PREFACE_PASSWORD: ${{ secrets.PREFACE_PASSWORD }}
           GOOGLE_CALENDAR_ID: ${{ secrets.GOOGLE_CALENDAR_ID }}
-        run: python3 main.py
+          BACKFILL_DAYS: ${{ inputs.backfill_days }}
+        run: |
+          if [ -n "$BACKFILL_DAYS" ]; then
+            python3 main.py --backfill "$BACKFILL_DAYS"
+          else
+            python3 main.py
+          fi
